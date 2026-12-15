@@ -22,7 +22,7 @@
 body {
   font-family: 'Outfit', sans-serif;
   min-height: 100vh;
-  overflow: hidden;
+  overflow-x: hidden; overflow-y: auto;
   color: #fff;
   cursor: default;
   user-select: none;
@@ -31,6 +31,7 @@ body {
 /* ── Fond ── */
 #bg-container {
   position: fixed; inset: 0; z-index: 0;
+  background: linear-gradient(135deg, #1e3a5f, #0f172a); /* secours si Unsplash est bloqué */
 }
 .bg-slide {
   position: absolute; inset: 0;
@@ -178,6 +179,14 @@ body {
   text-shadow: 0 1px 6px rgba(0,0,0,0.5);
   opacity: 0.90;
 }
+
+/* Glisser-déposer (mode édition) */
+body.edit-mode .tile[data-id] { cursor: grab; touch-action: none; }
+.tile.dragging { opacity: 0.25; }
+body.is-dragging, body.is-dragging * { cursor: grabbing !important; }
+body.is-dragging .tile:hover .tile-icon { transform: none; }
+.drag-ghost { position: fixed; z-index: 500; pointer-events: none; transition: none !important; box-shadow: 0 20px 48px rgba(0,0,0,0.5); }
+.tile-icon img { -webkit-user-drag: none; }
 
 /* Bouton supprimer (apparaît au survol) */
 .tile-delete {
@@ -692,6 +701,13 @@ const STORAGE_INT_KEY = 'portail_bg_interval';
 const STORAGE_ENG_KEY = 'portail_engine';
 const DEFAULT_INTERVAL = 120;
 
+function normalizeUrl(raw) {
+  raw = String(raw || '').trim();
+  if (!raw) return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = 'https://' + raw;
+  try { const u = new URL(raw); return /^https?:$/.test(u.protocol) ? u.href : null; } catch { return null; }
+}
+
 // Source unique de vérité pour les moteurs de recherche
 // L'icône SVG/HTML est ici : le panneau est généré dynamiquement depuis cet objet
 const ENGINES = {
@@ -743,7 +759,7 @@ const ENGINES = {
 
 // Tuiles par défaut
 const DEFAULT_TILES = [
-  { id: '1', name: 'M365',        url: 'https://m365.cloud.microsoft/apps/' },
+  { id: '1', name: 'M365',        url: 'https://m365.cloud.microsoft/apps/?domain_hint=j23.fr' },
   { id: '2', name: 'Teams',       url: 'https://teams.cloud.microsoft/' },
   { id: '3', name: 'Outlook',     url: 'https://outlook.cloud.microsoft' },
   { id: '4', name: 'OneNote',     url: 'https://onenote.cloud.microsoft' },
@@ -772,18 +788,19 @@ let currentEngine = safeStorage('get', STORAGE_ENG_KEY) || 'google';
 function safeStorage(op, key, value) {
   try {
     if (op === 'get')    return localStorage.getItem(key);
-    if (op === 'set')    return localStorage.setItem(key, value);
-    if (op === 'remove') return localStorage.removeItem(key);
+    if (op === 'set')    { localStorage.setItem(key, value); return true; }
+    if (op === 'remove') { localStorage.removeItem(key); return true; }
   } catch (e) {
     console.warn('localStorage indisponible :', e);
-    return null;
+    return op === 'get' ? null : false;
   }
 }
 
 function loadTiles() {
   try {
     const raw = safeStorage('get', STORAGE_KEY);
-    return raw ? JSON.parse(raw) : [...DEFAULT_TILES];
+    const data = raw ? JSON.parse(raw) : null;
+    return Array.isArray(data) ? data.filter(t => t && t.id && t.name && t.url) : [...DEFAULT_TILES];
   } catch { return [...DEFAULT_TILES]; }
 }
 
@@ -872,7 +889,7 @@ function makeInitialsIcon(name, size = 128) {
   ctx.fillStyle = grad;
   ctx.fill();
 
-  const letters = name.trim().split(/\s+/).slice(0, 2).map(w => w[0].toUpperCase()).join('');
+  const letters = name.trim().split(/\s+/).slice(0, 2).map(w => ([...w][0] || '').toUpperCase()).join('') || '?';
   ctx.fillStyle = 'rgba(255,255,255,0.95)';
   ctx.font = `600 ${size * (letters.length > 1 ? 0.38 : 0.46)}px "Outfit", "Segoe UI", sans-serif`;
   ctx.textAlign = 'center';
@@ -894,25 +911,25 @@ function getFaviconUrl(url) {
 }
 
 // Vérifie si le favicon Google est l'icône générique (16×16) et bascule sur les initiales si besoin
-function loadFaviconOrFallback(faviconUrl, name, imgEl) {
+function loadFaviconOrFallback(faviconUrl, name, imgEl, key) {
   const testImg = new Image();
   testImg.onload = () => {
-    imgEl.src = (testImg.naturalWidth <= 16 && testImg.naturalHeight <= 16)
-      ? makeInitialsIcon(name)
-      : faviconUrl;
+    const src = (testImg.naturalWidth <= 16 && testImg.naturalHeight <= 16) ? makeInitialsIcon(name) : faviconUrl;
+    if (key) iconCache.set(key, src);
+    imgEl.src = src;
   };
   testImg.onerror = () => { imgEl.src = makeInitialsIcon(name); };
   testImg.src = faviconUrl;
 }
 
 // FIX : résolution d'icône centralisée, utilisée par renderTiles ET updatePreview
+const iconCache = new Map(); // évite de recharger les favicons à chaque rendu
 function resolveIcon(url, name, imgEl) {
+  const key = url + '|' + name;
+  if (iconCache.has(key)) { imgEl.src = iconCache.get(key); return; }
   const faviconUrl = getFaviconUrl(url);
-  if (faviconUrl) {
-    loadFaviconOrFallback(faviconUrl, name, imgEl);
-  } else {
-    imgEl.src = makeInitialsIcon(name);
-  }
+  if (!faviconUrl) { imgEl.src = makeInitialsIcon(name); return; }
+  loadFaviconOrFallback(faviconUrl, name, imgEl, key);
 }
 
 // ═══════════════════════════════════════════
@@ -1036,7 +1053,7 @@ function resetToCarousel() {
   updateBgPanel();
 }
 
-let activeSlot = 0;
+let activeSlot = 0, fadeTimer = null;
 
 function preloadImage(url) {
   return new Promise((resolve) => {
@@ -1053,6 +1070,7 @@ function setBg(idx, immediate = false) {
   const prevSlot = activeSlot;
 
   const apply = () => {
+    clearTimeout(fadeTimer);
     bgSlides[nextSlot].classList.remove('active', 'fading-out');
     bgSlides[nextSlot].style.backgroundImage = `url('${bg.url}')`;
 
@@ -1064,7 +1082,7 @@ function setBg(idx, immediate = false) {
       void bgSlides[nextSlot].offsetWidth;
       bgSlides[nextSlot].style.transition = '';
       bgSlides[nextSlot].classList.add('active');
-      setTimeout(() => bgSlides[prevSlot].classList.remove('active'), 2000);
+      fadeTimer = setTimeout(() => bgSlides[prevSlot].classList.remove('active'), 2000);
     }
 
     activeSlot = nextSlot;
@@ -1098,6 +1116,7 @@ function renderTiles() {
 
     const img = document.createElement('img');
     img.alt = tile.name;
+    img.draggable = false;
     // FIX : appel à resolveIcon (fonction centralisée) au lieu de dupliquer le try/catch
     resolveIcon(tile.url, tile.name, img);
     iconDiv.appendChild(img);
@@ -1121,9 +1140,11 @@ function renderTiles() {
     div.appendChild(iconDiv);
     div.appendChild(label);
 
+    div.title = tile.name;
     div.addEventListener('click', () => {
+      if (justDragged) return;
       if (editMode) openModal(tile.id);
-      else window.open(tile.url, '_blank');
+      else window.open(tile.url, '_blank', 'noopener');
     });
 
     grid.appendChild(div);
@@ -1154,6 +1175,71 @@ function renderTiles() {
 // ═══════════════════════════════════════════
 //  MODAL
 // ═══════════════════════════════════════════
+
+// ═══════════════════════════════════════════
+//  GLISSER-DÉPOSER DES TUILES (mode édition, souris + tactile)
+// ═══════════════════════════════════════════
+let justDragged = false;
+(function initTileDrag() {
+  const grid = document.getElementById('tiles-grid');
+  let drag = null;
+
+  grid.addEventListener('pointerdown', (e) => {
+    const tile = e.target.closest('.tile[data-id]');
+    if (!editMode || !tile || e.button !== 0 || e.target.closest('.tile-delete')) return;
+    drag = { tile, x: e.clientX, y: e.clientY, id: e.pointerId, ghost: null };
+  });
+
+  document.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.ghost) {                       // seuil de 6 px : distingue clic et glisser
+      if (Math.hypot(dx, dy) < 6) return;
+      const icon = drag.tile.querySelector('.tile-icon');
+      const r = icon.getBoundingClientRect();
+      const g = icon.cloneNode(true);
+      g.className = 'tile-icon drag-ghost';
+      g.style.cssText = `left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px`;
+      document.body.appendChild(g);
+      drag.ghost = g;
+      drag.tile.classList.add('dragging');
+      document.body.classList.add('is-dragging');
+    }
+    drag.ghost.style.transform = `translate(${dx}px, ${dy}px) scale(1.08)`;
+    const over = document.elementFromPoint(e.clientX, e.clientY)?.closest('.tile[data-id]');
+    if (over && over !== drag.tile) moveTile(drag.tile, over);
+  });
+
+  function moveTile(tile, target) {
+    const items = [...grid.querySelectorAll('.tile[data-id]')];
+    const first = new Map(items.map(el => [el, el.getBoundingClientRect()]));
+    const after = items.indexOf(tile) < items.indexOf(target);
+    grid.insertBefore(tile, after ? target.nextSibling : target);
+    items.forEach(el => {                    // animation FLIP des tuiles voisines
+      if (el === tile) return;
+      const a = first.get(el), b = el.getBoundingClientRect();
+      const dx = a.left - b.left, dy = a.top - b.top;
+      if (dx || dy) el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: 180, easing: 'ease' });
+    });
+  }
+
+  function endDrag(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (drag.ghost) {
+      drag.ghost.remove();
+      drag.tile.classList.remove('dragging');
+      document.body.classList.remove('is-dragging');
+      const order = [...grid.querySelectorAll('.tile[data-id]')].map(el => el.dataset.id);
+      tiles = order.map(id => tiles.find(t => t.id === id)).filter(Boolean);
+      saveTiles();
+      justDragged = true;                    // empêche le clic qui suit le relâchement
+      setTimeout(() => { justDragged = false; }, 0);
+    }
+    drag = null;
+  }
+  document.addEventListener('pointerup', endDrag);
+  document.addEventListener('pointercancel', endDrag);
+})();
 
 function openModal(id) {
   editingId = id;
@@ -1192,15 +1278,18 @@ function updatePreview(name, url) {
   }
   img.style.display = 'block';
   // FIX : appel à resolveIcon au lieu de dupliquer la logique favicon
-  resolveIcon(url, name || url, img);
+  resolveIcon(normalizeUrl(url) || url, name || url, img);
 }
 
-document.getElementById('input-url').addEventListener('input', (e) => {
-  updatePreview(document.getElementById('input-name').value, e.target.value);
-});
-document.getElementById('input-name').addEventListener('input', (e) => {
-  updatePreview(e.target.value, document.getElementById('input-url').value);
-});
+let previewTimer = null;
+const refreshPreview = () => {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => updatePreview(
+    document.getElementById('input-name').value,
+    document.getElementById('input-url').value), 350);
+};
+document.getElementById('input-url').addEventListener('input', refreshPreview);
+document.getElementById('input-name').addEventListener('input', refreshPreview);
 
 document.getElementById('modal-cancel').addEventListener('click', closeModal);
 document.getElementById('modal-overlay').addEventListener('click', (e) => {
@@ -1210,8 +1299,9 @@ document.getElementById('modal-overlay').addEventListener('click', (e) => {
 document.getElementById('modal-save').addEventListener('click', () => {
   const name = document.getElementById('input-name').value.trim();
   let url    = document.getElementById('input-url').value.trim();
-  if (!name || !url) return;
-  if (!url.startsWith('http')) url = 'https://' + url;
+  url = normalizeUrl(url);
+  if (!name) return;
+  if (!url) { showToast('URL invalide (http ou https uniquement)', true); return; }
 
   if (editingId) {
     tiles = tiles.map(t => t.id === editingId ? { ...t, name, url } : t);
@@ -1347,7 +1437,7 @@ document.getElementById('import-file-input').addEventListener('change', (e) => {
     try {
       const imported = JSON.parse(ev.target.result);
       if (!Array.isArray(imported)) throw new Error('Format invalide');
-      const valid = imported.filter(t => t.name && t.url);
+      const valid = imported.map(t => ({ name: String(t?.name ?? '').trim(), url: normalizeUrl(t?.url) })).filter(t => t.name && t.url);
       if (valid.length === 0) throw new Error('Aucun raccourci valide trouvé');
       // FIX : IDs garantis uniques à l'import via crypto.randomUUID
       tiles = valid.map(t => ({
@@ -1387,21 +1477,27 @@ document.getElementById('bg-file-input').addEventListener('change', (e) => {
     showToast('Le fichier doit être une image', true);
     e.target.value = ''; return;
   }
-  if (file.size > 5 * 1024 * 1024) {
-    showToast('Image trop lourde (max 5 Mo)', true);
+  if (file.size > 20 * 1024 * 1024) {
+    showToast('Image trop lourde (max 20 Mo)', true);
     e.target.value = ''; return;
   }
-  const reader = new FileReader();
-  reader.onload = (ev) => {
-    try {
-      customBg = ev.target.result;
-      safeStorage('set', STORAGE_BG_KEY, customBg);
-      applyCustomBg(customBg);
-      updateSettingsPanel();
-      showToast('Image de fond appliquée ✨');
-    } catch { showToast('Impossible de sauvegarder (stockage plein ?)', true); }
+  const objUrl = URL.createObjectURL(file);
+  const im = new Image();
+  im.onload = () => {
+    const k = Math.min(1, 1920 / im.naturalWidth);
+    const c = document.createElement('canvas');
+    c.width = Math.round(im.naturalWidth * k); c.height = Math.round(im.naturalHeight * k);
+    c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+    URL.revokeObjectURL(objUrl);
+    const data = c.toDataURL('image/jpeg', 0.85);
+    if (!safeStorage('set', STORAGE_BG_KEY, data)) { showToast('Impossible de sauvegarder (stockage plein ?)', true); return; }
+    customBg = data;
+    applyCustomBg(customBg);
+    updateSettingsPanel();
+    showToast('Image de fond appliquée ✨');
   };
-  reader.readAsDataURL(file);
+  im.onerror = () => { URL.revokeObjectURL(objUrl); showToast('Image illisible', true); };
+  im.src = objUrl;
   e.target.value = '';
 });
 
